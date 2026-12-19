@@ -55,6 +55,7 @@ Ask these one at a time. Use the session's native question UI if available; othe
    - **Exponential backoff:** start at 2s, double up to 30s, cap total at 10min.
    - **Submit only:** return the `task_id` and let the caller poll elsewhere.
 6. **Extraction options** — default: none. Offer these, and expose only the ones the user picks:
+   - `max_pages`: Vindonissa reads the first 10 pages of a file. Ask how long the user's documents are; if some are longer than 10 pages, expose `max_pages` and set it to the length of the longest one.
    - `citations`: for each extracted value, the page and the text where it was found.
    - `deep_extract`: for long documents; slower. Always adds citations, plus per-field confidences and flags. Optionally with a `confidence_threshold` (0 to 1) below which a value is flagged.
    - `text_source: "text_layer"`: reads the text a digitally generated PDF already carries instead of transcribing the pages; exact and identical on every run.
@@ -124,10 +125,10 @@ Submit a file for processing.
 |---|---|---|---|
 | `file_base64` | string | yes | Base64-encoded PDF or image |
 | `project_id` | uuid | yes* | *Required unless the deprecated `project` (name) is sent. Sending both, or neither, returns `422`. Always send `project_id`. |
-| `document_type` | string | no | Document type name. Send either `document_type` or `document_type_id`, not both. Without either, the document is classified among the document types of the project. |
-| `document_type_id` | uuid | no | Document type UUID. Alternative to `document_type`. |
+| `document_type` | string | no | Document type name. Send either `document_type` or `document_type_id`; sending both returns `422`. A name that the project does not have returns `404`. Without either, the document is classified among the document types of the project. |
+| `document_type_id` | uuid | no | Document type UUID. Alternative to `document_type`. An ID that does not belong to the project returns `404`. |
 | `schema` | object | no | Overrides the stored schema for this request only. A JSON Schema, or a plain object mapping each field name to its definition. With `{}`, the model chooses the fields itself. |
-| `max_pages` | int | no | Default 10. Number of page images the extraction model receives, from the first page. The text of every page is read whatever this value, and `page_count` counts every page. Ignored with `deep_extract`. |
+| `max_pages` | int | no | Default 10, minimum 1. Number of pages read, from the first page. The pages after it are not read and not extracted, and `page_count` does not count them. Not applied with `deep_extract` or `split_rule`: both read the whole file. |
 | `high_precision` | bool | no | Default false. Adds a verification pass for higher accuracy; slower |
 | `force_ocr` | bool | no | Default false. Bypass OCR cache |
 | `text_source` | string | no | `ocr` (default) transcribes the pages. `text_layer` reads the text a digitally generated PDF already carries: exact, and identical on every run. A scan or an image is transcribed with OCR all the same. |
