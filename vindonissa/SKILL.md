@@ -65,7 +65,7 @@ Ask these one at a time. Use the session's native question UI if available; othe
 
 Write **one module** that exposes two functions (names should match language idioms):
 
-- `submit(file_bytes, file_name, project_id, document_type=None, high_precision=False, force_ocr=False, <options picked in question 6>) -> task_id`
+- `submit(file_bytes, project_id, document_type=None, high_precision=False, force_ocr=False, <options picked in question 6>) -> task_id`
   — `document_type` is the name or the UUID, depending on the answer to question 3.
 - `wait_for_result(task_id) -> result`  *(omit if user picked "Submit only")* — returns the whole `result` object; the extracted fields are in `result.data`.
 
@@ -78,8 +78,9 @@ Rules:
 - Set `Authorization: Bearer <key>` on every request.
 - Send `project_id`. Never send the deprecated `project` name.
 - Send at most one of `document_type` and `document_type_id`.
-- If submission returns a non-2xx status, raise/throw an error with the status code and the `detail` field of the response. Do **not** retry a 4xx.
+- If submission returns a non-2xx status, raise/throw an error with the status code and the `detail` field of the response. Do **not** retry a 4xx. A `503` means the service is temporarily unavailable: retry the submission up to 3 times with a growing delay (1s, 2s, 4s) before raising.
 - On `status == "failed"`, raise/throw an error that includes the `error` field from the response. Do **not** retry automatically.
+- Decide on `status` only. `error` can be set while a task is still `in_progress`: the API is about to run it again. Keep polling.
 - On a network error or a 5xx during polling, retry with the same interval. Do not reset the overall timeout. A 4xx during polling raises/throws.
 - **A result can be read only once** (see *Results are read once* below). Keep the `result` of the first `complete` response and return it; never request `/task_status` again for that task. If a `complete` response has `result: null`, raise/throw an error saying the result was already read.
 - Do not hide `result.needs_review` or `result.errors`: return them with `result.data` so the caller can decide, and log them if the repo logs warnings.
@@ -122,12 +123,11 @@ Submit a file for processing.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `file_base64` | string | yes | Base64-encoded PDF or image |
-| `file_name` | string | no | Original filename, for context |
 | `project_id` | uuid | yes* | *Required unless the deprecated `project` (name) is sent. Sending both, or neither, returns `422`. Always send `project_id`. |
 | `document_type` | string | no | Document type name. Send either `document_type` or `document_type_id`, not both. Without either, the document is classified among the document types of the project. |
 | `document_type_id` | uuid | no | Document type UUID. Alternative to `document_type`. |
 | `schema` | object | no | Overrides the stored schema for this request only. A JSON Schema, or a plain object mapping each field name to its definition. With `{}`, the model chooses the fields itself. |
-| `max_pages` | int | no | Default 10. Caps pages processed |
+| `max_pages` | int | no | Default 10. Number of page images the extraction model receives, from the first page. The text of every page is read whatever this value, and `page_count` counts every page. Ignored with `deep_extract`. |
 | `high_precision` | bool | no | Default false. Adds a verification pass for higher accuracy; slower |
 | `force_ocr` | bool | no | Default false. Bypass OCR cache |
 | `text_source` | string | no | `ocr` (default) transcribes the pages. `text_layer` reads the text a digitally generated PDF already carries: exact, and identical on every run. A scan or an image is transcribed with OCR all the same. |
@@ -183,7 +183,7 @@ Poll for result.
 |---|---|
 | `status` | `not_started`, `in_progress`, `complete` or `failed` |
 | `result` | The result of a `complete` task, `null` otherwise |
-| `error` | Message of a `failed` task, `null` otherwise |
+| `error` | Message of a `failed` task. Also set while a task `in_progress` waits for another attempt after a failed one. `null` otherwise |
 | `progress`, `plan_steps`, `step`, `sentence`, `trace` | Used by other products. Always `null` for a document task |
 | `created_at`, `updated_at` | UTC, ISO 8601 without an offset |
 
@@ -192,7 +192,7 @@ Poll for result.
 | Field | Notes |
 |---|---|
 | `data` | The extracted fields, following the schema. A list with one entry per document when the request has a `split_rule` |
-| `errors` | Error codes, e.g. `schema_validation_failed` (a validation rule of the document type failed). Empty when nothing went wrong |
+| `errors` | Error codes, listed below. Empty when nothing went wrong |
 | `needs_review` | `true` when the result should be checked before use: an error was reported, or the document type is uncertain |
 | `document_type` | The document type used, as `project/document_type` |
 | `classification_confidence` | From 0 to 1. `1.0` when the request names the document type |
@@ -200,10 +200,22 @@ Poll for result.
 | `extraction_method` | `general`, or `specialized_<document_type>` when a trained routine was used |
 | `routine_id` | Version of the routine used, `null` without one |
 | `extraction_time` | Duration of the extraction, in seconds |
-| `input_file` | Internal name of the processed file. Not the `file_name` you sent |
+| `input_file` | Internal name of the processed file, not the name of your file |
 | `citations` | Only with `citations` or `deep_extract`. One entry per extracted value, keyed by its path in `data` (e.g. `line_items[0].quantity`). `null` for a value the text of the document does not hold (inferred, computed or reformatted) |
 | `field_confidences` | Only with `deep_extract`. Keyed like `citations`: how sure the model was of each value, from 0 to 1. It ranks values; it is not the probability that a value is right |
 | `field_flags` | Only with `deep_extract`. Keyed like `citations`: values to check, each with a list of reasons. `low_confidence`: below the request's `confidence_threshold`. `conflicting_values`: two parts of the document gave different values; `candidates` lists each value with its pages, the first being the one kept in `data`. A flag does not change `needs_review` |
+
+**Error codes** (the values of `errors`; a result with an error code has `needs_review: true`):
+
+| Code | Meaning |
+|---|---|
+| `schema_validation_failed` | The extracted data does not satisfy the schema or a validation rule. The task completes, with the data |
+| `document_type_not_recognized` | The document matched none of the document types of the project, or its type has no schema. The task completes, with empty `data` |
+| `classification_failed` | The document could not be classified |
+| `ocr_empty` | No text could be read from the document: usually a poor scan |
+| `extraction_failed` | The extraction did not produce a usable result. For a whole document the task runs again, up to three attempts in total, then ends as `failed`. With a `split_rule`, the code sits in the entry of the document concerned |
+| `processing_failed` | Any other error that stopped the processing |
+| `split_uncertain` | Only with a `split_rule`: see the entries of `data` below |
 
 **Fields of a citation:** `page` (from 1); `kind` (`text` or `table`); for a table cell, `table` and `row` (from 1) and `column` (name); `match` (`exact`, or `number` / `date` when written differently, e.g. `1'250.00` for `1250.0`); `snippet` (the line or cell, up to 200 characters); `occurrences` (above 1, the place reported is one of several).
 
@@ -211,7 +223,7 @@ Poll for result.
 
 **Done condition:** `status` is `complete` (success → read `result`) or `failed` (error → read `error`).
 
-**Results are read once.** By default, the first `GET /task_status/{task_id}` of a finished task returns the result and deletes it. Later calls return the same status with `result: null`. Store the result when you receive it. A result that is never read is deleted about one hour after the task ends.
+**Results are read once.** By default, the first `GET /task_status/{task_id}` of a finished task returns the result and deletes it. Later calls return the same status with `result` and `error` set to `null`. Store the result when you receive it. A result that is never read is deleted about one hour after the task ends.
 
 ### Status codes
 
@@ -224,6 +236,7 @@ Poll for result.
 | `404` | Project, document type or task not found, or not owned by the user |
 | `422` | Validation error: missing or invalid field, document over the page limit, password-protected PDF |
 | `500` | Internal server error |
+| `503` | Service temporarily unavailable: retry after a short delay |
 
 Error responses carry a `detail` field with a human-readable message.
 
@@ -236,7 +249,6 @@ curl -X POST https://api.helvetii.ai/process_file \
   -H "Content-Type: application/json" \
   -d '{
     "file_base64": "'"$(base64 -i my.pdf)"'",
-    "file_name": "my.pdf",
     "project_id": "<your-project-uuid>",
     "document_type": "invoice",
     "max_pages": 10
